@@ -232,11 +232,14 @@ class Track {
   }
 }
 
-async function retry(fn) {
+async function retry(fn, mode) {
   for (let i = 0; ; i++) {
-    try { return await fn(); } catch (e) {
-      if (e.fatal || i >= 2) throw e;
-      await new Promise(r => setTimeout(r, 3000 * (i + 1)));
+    try { const r = await fn(); if (i && mode) status(mode, 'Η σύνδεση επανήλθε.'); return r; } catch (e) {
+      // no internet: the audio waits in memory as long as it takes (closing the app loses it); not dictation, whose text would paste minutes later wherever the cursor is
+      const wait = e.offline && mode && mode !== 'dictate';
+      if (wait) status(mode, 'Χωρίς σύνδεση: ο ήχος κρατιέται και στέλνεται μόλις επανέλθει το internet…', true);
+      if (e.fatal || (i >= 2 && !wait)) throw e;
+      await new Promise(r => setTimeout(r, wait ? 5000 : 3000 * (i + 1)));
     }
   }
 }
@@ -245,6 +248,8 @@ async function retry(fn) {
 
 const rec = { mode: null, busy: false, tracks: [], closers: [], queue: Promise.resolve(), pending: 0 };
 let noMic = false; // no microphone anywhere (see checkMic): the record buttons are greyed out
+// each page keeps its own audio source: dictation the mic, the meeting the computer's sound, the teleprompt (and outline) the mic
+const source = mode => !host.system || mode === 'dictate' ? 'mic' : prefs.get('source.' + mode, mode === 'meeting' ? 'system' : 'mic');
 const panel = mode => document.getElementById(mode);
 const recBtn = mode => panel(mode).querySelector('.rec');
 
@@ -262,7 +267,7 @@ function paintRec() {
     b.innerHTML = icon(on ? 'stop' : 'mic', b.dataset.label ? 24 : 32) + (b.dataset.label ? `<span>${on ? 'Διακοπή' : b.dataset.label}</span>` : '');
     b.classList.toggle('on', on);
     b.setAttribute('aria-label', on ? 'Τέλος ηχογράφησης' : 'Έναρξη ηχογράφησης');
-    b.disabled = rec.busy || (noMic && !rec.mode);
+    b.disabled = rec.busy || (noMic && !rec.mode && source(mode) !== 'system');
   }
 }
 
@@ -286,7 +291,7 @@ async function toggleRec(mode) {
     toast(provider() === 'local' ? 'Δεν βρέθηκε τοπικό μοντέλο whisper σε αυτόν τον υπολογιστή.' : `Βάλε πρώτα το κλειδί της ${PROVIDERS[provider()].name} στις Ρυθμίσεις.`);
     return show('settings');
   }
-  const src = host.system ? prefs.get('source', 'mic') : 'mic';
+  const src = source(mode);
   const both = src === 'both';
   Object.assign(rec, {
     mode, tracks: [], closers: [], failed: false, paused: false,
@@ -469,7 +474,7 @@ function enqueue(mode, pcm, sec, who) {
       const r = await retry(() => o.offline
         ? host.whisper(wav(pcm), { translate: mode === 'prompt' && prompt.whisperEnglish(), lang: o.lang, model: o.wmodel, terms: prefs.get('lessonTerms', '') }).then(text => ({ text }))
         : direct ? translateAudio(o.key, pcm, direct).then(text => ({ text, translated: true }))
-        : transcribe(o.key, o.model, pcm, { bias: o.bias, provider: o.provider, lang: o.lang }));
+        : transcribe(o.key, o.model, pcm, { bias: o.bias, provider: o.provider, lang: o.lang }), mode);
       const text = (r.text || '').trim();
       if (line) {
         if (text) Object.assign(line, { text, pending: false }); else meeting.lines.splice(meeting.lines.indexOf(line), 1);
@@ -509,7 +514,7 @@ async function stopRec() {
   if (rec.diarize && t && t.allLen > SR && meeting.lines.length) {
     status(mode, 'Αναγνώριση ομιλητών…');
     try {
-      const j = await retry(() => transcribe(rec.opts.key, rec.opts.model, concat(t.all), { diarize: true, bias: rec.opts.bias, provider: rec.opts.provider, lang: rec.opts.lang }));
+      const j = await retry(() => transcribe(rec.opts.key, rec.opts.model, concat(t.all), { diarize: true, bias: rec.opts.bias, provider: rec.opts.provider, lang: rec.opts.lang }), mode);
       const lines = speakerLines(j);
       if (lines.length) setLines(lines);
       status(mode, t.overflow ? 'Έτοιμο. Οι ομιλητές χωρίστηκαν μόνο στην πρώτη ώρα.' : 'Έτοιμο.');
@@ -1198,14 +1203,11 @@ const diarizeBox = $('#diarizeBox');
 diarizeBox.checked = prefs.get('diarize', '1') === '1';
 diarizeBox.onchange = () => prefs.set('diarize', diarizeBox.checked ? '1' : '0');
 
-// one audio input for every page; Settings, Σύσκεψη and the Teleprompt bar show the same choice
 const SOURCES = [['mic', 'Μικρόφωνο'], ['system', 'Ήχος υπολογιστή'], ['both', 'Και τα δύο']];
 function paintSource() {
-  const v = prefs.get('source', 'mic'), pick = x => { prefs.set('source', x); paintSource(); };
-  segmented($('#sourcePick'), SOURCES, v, pick);
-  segmented($('#inputPick'), SOURCES, v, pick);
-  $('#promptSource').value = v;
-  checkMic();
+  segmented($('#sourcePick'), SOURCES, source('meeting'), x => { prefs.set('source.meeting', x); paintSource(); });
+  $('#promptSource').value = source('prompt');
+  paintRec();
 }
 
 // ---------- no microphone: the app has nothing to caption, so it says so and greys out recording ----------
@@ -1213,7 +1215,7 @@ function paintSource() {
 async function checkMic() {
   let has = true;
   try { has = (await navigator.mediaDevices.enumerateDevices()).some(d => d.kind === 'audioinput'); } catch { /* can't tell: don't block */ }
-  noMic = !has && !mics?.phones() && (!host.system || prefs.get('source', 'mic') !== 'system');
+  noMic = !has && !mics?.phones();
   $('#noMic').hidden = !noMic;
   paintRec();
 }
@@ -1459,7 +1461,7 @@ const pcmic = (() => {
 })();
 
 if (host.system) {
-  $('#promptSource').onchange = e => { prefs.set('source', e.target.value); paintSource(); };
+  $('#promptSource').onchange = e => { prefs.set('source.prompt', e.target.value); paintSource(); };
   paintSource();
 } else {
   $('#sourcePick').remove(); // phones/tablets: the microphone only

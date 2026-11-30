@@ -167,6 +167,10 @@ function usageSummary(log, now = Date.now()) {
 /** Scribe's keyterms: at most 50 characters and 5 words each, none of < > { } [ ] \ (shortcut: the first 100, as Mistral's). */
 const keyterms = bias => bias.filter(t => t.length <= 50 && t.split(/\s+/).length <= 5 && !/[<>{}[\]\\]/.test(t));
 
+// a request the dropped Wi-Fi left hanging would block every chunk queued behind it: give up after 30 s + the audio's length
+const deadline = pcm => AbortSignal.timeout(30000 + pcm.length / SR * 1000);
+const offline = () => Object.assign(new Error('Δεν υπάρχει σύνδεση στο διαδίκτυο.'), { offline: true });
+
 async function transcribe(key, model, pcm, { diarize = false, bias = [], provider = 'mistral', lang = 'el' } = {}) {
   const f = new FormData(), el = provider === 'elevenlabs';
   if (el) {
@@ -188,9 +192,9 @@ async function transcribe(key, model, pcm, { diarize = false, bias = [], provide
   }
   let r;
   try {
-    r = await fetch(PROVIDERS[provider].api + (el ? '/speech-to-text' : '/audio/transcriptions'), { method: 'POST', headers: auth(provider, key), body: f });
+    r = await fetch(PROVIDERS[provider].api + (el ? '/speech-to-text' : '/audio/transcriptions'), { method: 'POST', headers: auth(provider, key), body: f, signal: deadline(pcm) });
   } catch {
-    throw new Error('Δεν υπάρχει σύνδεση στο διαδίκτυο.');
+    throw offline();
   }
   if (await badKey(r)) throw Object.assign(new Error('Λάθος κλειδί API — έλεγξέ το στις Ρυθμίσεις.'), { fatal: true });
   if (!r.ok) throw new Error(`Σφάλμα διακομιστή ${r.status}: ${(await r.text()).slice(0, 160)}`);
@@ -224,9 +228,10 @@ async function translateAudio(key, pcm, lang) {
       body: JSON.stringify({ model, temperature: 0, messages: [{ role: 'user', content: [
         { type: 'input_audio', input_audio: b64 },
         { type: 'text', text: `Translate this speech into ${lang}. Reply with the translation only; reply with nothing if there is no speech.` }] }] }),
+      signal: deadline(pcm),
     });
   } catch {
-    throw new Error('Δεν υπάρχει σύνδεση στο διαδίκτυο.');
+    throw offline();
   }
   if (r.status === 401) throw Object.assign(new Error('Λάθος κλειδί API — έλεγξέ το στις Ρυθμίσεις.'), { fatal: true });
   if (!r.ok) throw new Error(`Σφάλμα διακομιστή ${r.status}: ${(await r.text()).slice(0, 160)}`);
